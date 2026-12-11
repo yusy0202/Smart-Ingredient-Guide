@@ -8,6 +8,7 @@ import logging
 from typing import Optional
 
 from rank_bm25 import BM25Okapi
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -33,6 +34,8 @@ class RAGService:
         self.embedding_service = EmbeddingService()
         self.vector_service = VectorService()
         self.llm_service = LLMService()
+        # BM25 索引缓存：语料签名不变时复用，避免每次检索重建全量索引
+        self._bm25_cache = {"signature": None, "bm25": None, "food_ids": []}
 
     def search_and_generate(
         self,
@@ -57,11 +60,8 @@ class RAGService:
         # 2. BM25 关键词检索（补充召回）
         bm25_results = self._bm25_search(query, top_k=top_k * 2)
 
-        # 3. 合并去重
-        merged = self._merge_results(vector_results, bm25_results)
-
-        # 4. 重排序（基于向量相似度和BM25分数的加权融合）
-        reranked = self._rerank(query, merged, top_k=top_k)
+        # 3&4. RRF 倒数排名融合（基于排名而非原始分数，两路分数尺度不可比）
+        reranked = self._rrf_fuse(vector_results, bm25_results, top_k=top_k)
 
         # 5. 如果有用户ID，根据健康档案进行个性化过滤
         if user_id:
@@ -328,29 +328,34 @@ class RAGService:
         """
         db: Session = SessionLocal()
         try:
-            # 从数据库获取所有活跃食品的文本信息
-            foods = db.query(Food).filter(Food.is_active == True).all()
-            if not foods:
+            # 先用轻量聚合查询得到语料签名，避免每次检索都把全表文本读出来重建索引
+            total, max_id = db.query(
+                func.count(Food.id), func.max(Food.id)
+            ).filter(Food.is_active == True).one()
+            if not total:
                 return []
 
-            # 构建文档语料（每条食品的名称+品牌+分类+成分）
-            corpus = []
-            food_ids = []
-            for food in foods:
-                doc = f"{food.name} {food.brand or ''} {food.category or ''} {food.ingredients or ''}"
-                # 中文简单分词（按字符切分）
-                tokens = list(doc.replace(" ", ""))
-                corpus.append(tokens)
-                food_ids.append(food.id)
+            signature = (total, max_id)
+            if self._bm25_cache["signature"] != signature:
+                foods = db.query(Food).filter(Food.is_active == True).all()
+                corpus = []
+                food_ids = []
+                for food in foods:
+                    doc = f"{food.name} {food.brand or ''} {food.category or ''} {food.ingredients or ''}"
+                    corpus.append(self._tokenize(doc))
+                    food_ids.append(food.id)
+                self._bm25_cache = {
+                    "signature": signature,
+                    # BM25Okapi 在构造时统计词频与文档频率，重建成本高，故缓存
+                    "bm25": BM25Okapi(corpus),
+                    "food_ids": food_ids,
+                }
+                logger.info(f"BM25 索引重建完成: documents={len(food_ids)}")
 
-            # 构建BM25索引
-            bm25 = BM25Okapi(corpus)
+            bm25: BM25Okapi = self._bm25_cache["bm25"]
+            food_ids: list[int] = self._bm25_cache["food_ids"]
 
-            # 查询分词
-            query_tokens = list(query.replace(" ", ""))
-
-            # 计算BM25分数
-            scores = bm25.get_scores(query_tokens)
+            scores = bm25.get_scores(self._tokenize(query))
 
             # 取top_k结果
             top_indices = sorted(
@@ -376,81 +381,68 @@ class RAGService:
         finally:
             db.close()
 
-    def _merge_results(
+    @staticmethod
+    def _tokenize(text: str) -> list[str]:
+        """
+        中文切词：单字 unigram + 相邻二元 bigram。
+
+        中文没有空格，原实现按单字切分会丢掉"无糖""全麦""代餐"这类词的
+        字序信息，导致关键词召回不准；用 bigram 可以在不引入第三方分词词典
+        的前提下恢复大部分词级信号，查询与文档使用同一套切分规则。
+        """
+        chars = [c for c in text.lower() if not c.isspace()]
+        tokens = list(chars)
+        tokens.extend(chars[i] + chars[i + 1] for i in range(len(chars) - 1))
+        return tokens
+
+    def _rrf_fuse(
         self,
         vector_results: list[dict],
         bm25_results: list[dict],
-    ) -> list[dict]:
-        """
-        合并向量检索和BM25检索结果（去重）
-        """
-        merged = {}
-        # 向量检索结果权重
-        for item in vector_results:
-            fid = item["food_id"]
-            merged[fid] = {
-                "food_id": fid,
-                "vector_score": item.get("score", 0),
-                "bm25_score": 0,
-                "metadata": item.get("metadata", {}),
-                "document": item.get("document", ""),
-            }
-
-        # BM25结果补充
-        for item in bm25_results:
-            fid = item["food_id"]
-            if fid in merged:
-                merged[fid]["bm25_score"] = item.get("score", 0)
-            else:
-                merged[fid] = {
-                    "food_id": fid,
-                    "vector_score": 0,
-                    "bm25_score": item.get("score", 0),
-                    "metadata": {},
-                    "document": "",
-                }
-
-        return list(merged.values())
-
-    def _rerank(
-        self,
-        query: str,
-        merged_results: list[dict],
         top_k: int = 10,
+        rrf_k: int = 60,
         vector_weight: float = 0.7,
         bm25_weight: float = 0.3,
     ) -> list[dict]:
         """
-        重排序：基于向量相似度和BM25分数的加权融合
-        :param query: 查询文本
-        :param merged_results: 合并后的结果
-        :param top_k: 返回数量
-        :param vector_weight: 向量分数权重
-        :param bm25_weight: BM25分数权重
+        RRF（Reciprocal Rank Fusion）倒数排名融合。
+
+        只使用两路的排名而不使用原始分数：余弦相似度落在 0~1，BM25 分数无上界，
+        直接按分数加权需要归一化，而除以当前批次最大值的归一化会被单条异常高分
+        拉偏。RRF 用 1/(k+rank) 把两路折算到同一尺度，天然规避该问题。
+
+        公式：score(d) = Σ w_i / (rrf_k + rank_i(d))，rank 从 1 开始
         """
-        # 归一化各分数
-        if not merged_results:
-            return []
+        fused: dict[int, dict] = {}
 
-        vector_scores = [r["vector_score"] for r in merged_results]
-        bm25_scores = [r["bm25_score"] for r in merged_results]
+        def accumulate(results: list[dict], weight: float, score_key: str) -> None:
+            for rank, item in enumerate(results, start=1):
+                fid = item["food_id"]
+                entry = fused.get(fid)
+                if entry is None:
+                    entry = {
+                        "food_id": fid,
+                        "vector_score": 0,
+                        "bm25_score": 0,
+                        "metadata": item.get("metadata", {}),
+                        "document": item.get("document", ""),
+                        "rrf_score": 0.0,
+                    }
+                    fused[fid] = entry
+                elif not entry["metadata"] and item.get("metadata"):
+                    # 仅向量库侧存有 metadata/document，BM25 侧只有 id 和分数
+                    entry["metadata"] = item["metadata"]
+                    entry["document"] = item.get("document", "")
+                entry[score_key] = item.get("score", 0)
+                entry["rrf_score"] += weight / (rrf_k + rank)
 
-        max_vs = max(vector_scores) if vector_scores and max(vector_scores) > 0 else 1
-        max_bs = max(bm25_scores) if bm25_scores and max(bm25_scores) > 0 else 1
+        accumulate(vector_results, vector_weight, "vector_score")
+        accumulate(bm25_results, bm25_weight, "bm25_score")
 
-        for r in merged_results:
-            norm_vs = r["vector_score"] / max_vs if max_vs > 0 else 0
-            norm_bs = r["bm25_score"] / max_bs if max_bs > 0 else 0
-            r["final_score"] = vector_weight * norm_vs + bm25_weight * norm_bs
-
-        # 按综合分数排序
-        sorted_results = sorted(
-            merged_results,
-            key=lambda x: x["final_score"],
-            reverse=True,
-        )[:top_k]
-
-        return sorted_results
+        ranked = sorted(fused.values(), key=lambda x: x["rrf_score"], reverse=True)[:top_k]
+        for item in ranked:
+            item["final_score"] = round(item.pop("rrf_score"), 6)
+        return ranked
 
     def _personalize_filter(
         self,
