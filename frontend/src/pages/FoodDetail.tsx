@@ -28,6 +28,7 @@ import type { FoodItem } from '../api';
 import NutritionTable from '../components/NutritionTable';
 import { isLoggedIn } from '../utils/auth';
 import { getCategoryStyle, getStableImageUrl } from '../utils/foodCategoryMap';
+import { toPlainText } from '../utils/formatAi';
 import { useUser } from '../contexts/UserContext';
 import { checkFoodWarnings } from '../utils/healthCheck';
 
@@ -81,7 +82,7 @@ const FoodDetail: React.FC = () => {
     setAiLoading(true);
     getNutritionAnalysis({ food_id: Number(id) })
       .then((res: any) => {
-        setAiAnalysis(res.data?.analysis || res.analysis || res.data || '暂无分析结果');
+        setAiAnalysis(toPlainText(res.data?.analysis || res.analysis || res.data || '暂无分析结果'));
       })
       .catch(() => {
         message.error('AI分析请求失败');

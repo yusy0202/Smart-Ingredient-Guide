@@ -18,6 +18,7 @@ import { useNavigate } from 'react-router-dom';
 import { compareFoods, getFoods, getFoodDetail } from '../api';
 import type { FoodItem } from '../api';
 import { isLoggedIn } from '../utils/auth';
+import { toPlainText } from '../utils/formatAi';
 
 const { Title, Text } = Typography;
 
@@ -107,7 +108,7 @@ const Compare: React.FC = () => {
     try {
       const res: any = await compareFoods({ food_ids: compareIds });
       setCompareResult(res.data || res);
-      setAiAnalysis(res.data?.analysis || res.analysis || '');
+      setAiAnalysis(toPlainText(res.data?.analysis || res.analysis || ''));
     } catch {
       message.error('对比分析失败');
     } finally {

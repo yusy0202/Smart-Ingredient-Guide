@@ -119,6 +119,23 @@ JWT_SECRET_KEY=your-secret-key                  # 生产环境务必修改
 
 > 💡 **Mock 降级**：未配置 `LLM_API_KEY` 时，AI 分析功能会自动切换到本地规则生成，核心流程不受影响。
 
+## 📸 界面预览
+
+| 首页与个性化推荐 | 语义搜索 |
+|:---:|:---:|
+| ![首页](docs/screenshots/01-home.png) | ![搜索](docs/screenshots/03-search.png) |
+| **食品详情与营养表** | **AI 营养解读** |
+| ![详情](docs/screenshots/02-detail.png) | ![AI 解读](docs/screenshots/06-ai-analysis.png) |
+| **多食品营养对比** | **订单管理** |
+| ![对比](docs/screenshots/07-compare.png) | ![订单](docs/screenshots/04-orders.png) |
+
+<details>
+<summary>后台食品管理</summary>
+
+![食品管理](docs/screenshots/05-admin-foods.png)
+
+</details>
+
 ## 👤 演示账号
 
 账号使用**手机号**登录，由 `scripts/seed_sample_data.py` 初始化：
